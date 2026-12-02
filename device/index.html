@@ -1,0 +1,821 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>远程查看</title>
+<style>
+html, body { margin: 0; height: 100%; background: #111; color: #ddd; overflow: hidden;
+  font: 13px system-ui, "Microsoft YaHei", sans-serif; }
+#stage { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+canvas { display: block; outline: none; background: #000; }
+canvas.ctl { cursor: crosshair; }
+#bar { position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 10;
+  display: flex; gap: 6px; align-items: center; padding: 4px 10px; white-space: nowrap;
+  background: rgba(32, 32, 32, .88); border-radius: 0 0 8px 8px; transition: transform .2s; }
+#bar.hide { transform: translate(-50%, -100%); }
+#bar button { background: #3a3a3a; color: #eee; border: 1px solid #555; border-radius: 4px;
+  padding: 2px 8px; font: inherit; cursor: pointer; }
+#bar button:hover { background: #4a4a4a; }
+#bar label { display: flex; align-items: center; gap: 3px; cursor: pointer; }
+#bar label.off { opacity: .5; cursor: default; }
+#who { color: #9cf; }
+#st { min-width: 210px; font-variant-numeric: tabular-nums; }
+#msg { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 9;
+  max-width: 560px; padding: 14px 18px; background: rgba(40, 40, 40, .95); border-radius: 8px;
+  line-height: 1.6; display: none; }
+#bar button:disabled { opacity: .5; cursor: default; }
+#bar button.rec { background: #932525; border-color: #d64545; color: #fff; font-variant-numeric: tabular-nums; }
+#bar button.rec:hover { background: #a82b2b; }
+#bar button.rec::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px;
+  border-radius: 50%; background: #ff5c5c; vertical-align: middle; animation: recBlink 1s infinite; }
+@keyframes recBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: .25; } }
+#drop { position: fixed; inset: 0; z-index: 20; display: none; align-items: center; justify-content: center;
+  box-sizing: border-box; border: 4px dashed #9cf; background: rgba(20, 60, 110, .72); color: #fff;
+  font-size: 22px; text-align: center; line-height: 1.8; white-space: pre-line; pointer-events: none; }
+#up { position: fixed; right: 12px; bottom: 12px; z-index: 11; width: 340px; padding: 10px 12px; display: none;
+  box-sizing: border-box; background: rgba(32, 32, 32, .94); border-radius: 8px; line-height: 1.6; }
+#up .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+#up .row b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#up button { background: #3a3a3a; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 0 8px;
+  font: inherit; cursor: pointer; flex: none; }
+#up button:hover { background: #4a4a4a; }
+#upName, #upInfo { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #aaa; }
+#upBarBg { height: 6px; margin: 4px 0; background: #444; border-radius: 3px; overflow: hidden; }
+#upBar { height: 100%; width: 0; background: #4a9eff; transition: width .15s; }
+#upErr { max-height: 120px; overflow-y: auto; color: #f99; font-size: 12px; word-break: break-all; }
+#upErr div + div { margin-top: 2px; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv" tabindex="0" class="ctl"></canvas></div>
+<div id="bar">
+  <span id="who"></span>
+  <span id="st">连接中…</span>
+  <label id="lbCtl" title="关掉后只看不控制"><input type="checkbox" id="cbCtl" checked>控制</label>
+  <button id="bLock" title="发送 Super+L 锁屏（deepin、UOS、Kylin 默认都是这个快捷键）">锁屏</button>
+  <button id="bKey" title="立即请求一个关键帧">刷新</button>
+  <button id="bShot" title="截取当前画面并下载为 PNG" disabled>截屏</button>
+  <button id="bRec" title="开始录制当前画面，结束时保存为 MP4" disabled>录屏</button>
+  <button id="bUp" title="把本机的文件传到设备上。也可以直接把文件或文件夹拖进页面">上传</button>
+  <button id="bFull" title="全屏后可以捕获 Win、Alt+Tab 等系统键，长按 Esc 退出">全屏</button>
+</div>
+<input type="file" id="fileIn" multiple hidden>
+<div id="drop"></div>
+<div id="up">
+  <div class="row"><b id="upTitle"></b><button id="upX" title="取消上传 / 关闭">×</button></div>
+  <div id="upName"></div>
+  <div id="upBarBg"><div id="upBar"></div></div>
+  <div id="upInfo"></div>
+  <div id="upErr"></div>
+</div>
+<div id="msg"></div>
+<script>
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d', { alpha: false, desynchronized: true });
+const st = document.getElementById('st'), msgEl = document.getElementById('msg');
+const who = document.getElementById('who');
+const bar = document.getElementById('bar'), cbCtl = document.getElementById('cbCtl');
+const lbCtl = document.getElementById('lbCtl');
+const bShot = document.getElementById('bShot'), bRec = document.getElementById('bRec');
+
+let ws = null, dec = null, cfg = null, waitKey = true, ts = 0, retryTimer = null;
+let pendingFrame = null, rafPending = false, hasFrame = false;
+let nFrames = 0, nBytes = 0, lastFrameAt = 0;
+let remoteHost = '', lastSps = null, lastPps = null, rec = null;
+let control = true, canControl = true;
+const keysDown = new Set(), btnsDown = new Set();
+
+function showMsg(t) { msgEl.textContent = t; msgEl.style.display = t ? 'block' : 'none'; }
+
+if (!('VideoDecoder' in window)) {
+  showMsg('这个页面需要 WebCodecs：请用 Chrome 或 Edge，并且通过 http://localhost 打开（SSH 隧道）。' +
+          '直接用局域网 IP 打开时浏览器不提供 WebCodecs。');
+  throw new Error('no WebCodecs');
+}
+
+// 画布按比例铺满窗口
+function layout() {
+  if (!cfg) return;
+  const s = Math.min(innerWidth / cfg.w, innerHeight / cfg.h);
+  cv.style.width = Math.floor(cfg.w * s) + 'px';
+  cv.style.height = Math.floor(cfg.h * s) + 'px';
+}
+addEventListener('resize', layout);
+
+// 解码与绘制：只保留最新一帧，在下一次 rAF 画
+function draw() {
+  rafPending = false;
+  if (!pendingFrame) return;
+  ctx.drawImage(pendingFrame, 0, 0, cv.width, cv.height);
+  if (!hasFrame) { hasFrame = true; bShot.disabled = false; }
+  pendingFrame.close();
+  pendingFrame = null;
+}
+function onFrame(f) {
+  if (pendingFrame) pendingFrame.close();
+  pendingFrame = f;
+  nFrames++;
+  lastFrameAt = performance.now();
+  if (!rafPending) { rafPending = true; requestAnimationFrame(draw); }
+}
+function newDecoder() {
+  if (dec && dec.state !== 'closed') { try { dec.close(); } catch (e) {} }
+  dec = new VideoDecoder({
+    output: onFrame,
+    error: e => { console.warn('解码出错', e); setTimeout(() => { newDecoder(); requestKey(); }, 100); },
+  });
+  dec.configure({ codec: cfg.codec, codedWidth: cfg.w, codedHeight: cfg.h, optimizeForLatency: true });
+  waitKey = true;
+}
+function requestKey() {
+  waitKey = true;
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send('{"t":"kf"}');
+}
+
+function setControl(on) {
+  if (!on) releaseAll();
+  control = on && canControl;
+  cbCtl.checked = control;
+  cv.classList.toggle('ctl', control);
+}
+
+// WebSocket
+function connect() {
+  clearTimeout(retryTimer);
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  st.textContent = '连接中…';
+  ws.onmessage = ev => {
+    if (typeof ev.data === 'string') {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'hello') {
+        remoteHost = m.host || '';
+        document.title = `${m.user}@${m.host} 远程查看`;
+        who.textContent = `${m.user}@${m.host}`;
+        who.title = `画面：${m.desc}\n键鼠：${m.input}`;
+        canControl = m.control;
+        cbCtl.disabled = !canControl;
+        lbCtl.classList.toggle('off', !canControl);
+        lbCtl.title = canControl ? '关掉后只看不控制' : `不能控制：${m.input}`;
+        setControl(canControl && cbCtl.checked);
+      } else if (m.type === 'config') {
+        if (rec && (rec.width !== m.w || rec.height !== m.h)) stopRec('分辨率变化，已自动保存录屏');
+        cfg = m;
+        lastSps = null; lastPps = null;
+        cv.width = m.w; cv.height = m.h;
+        layout();
+        newDecoder();
+        bRec.disabled = false;
+        showMsg('');
+      } else if (m.type === 'notice') {
+        showMsg(m.msg);
+        if (!m.sticky) setTimeout(() => showMsg(''), 4000); // sticky 的一直显示到画面出来
+      }
+      return;
+    }
+    if (!dec || dec.state !== 'configured') return;
+    const u8 = new Uint8Array(ev.data);
+    const key = (u8[0] & 1) === 1;
+    const h264 = u8.subarray(1);
+    nBytes += u8.length;
+    if (rec) onRecPacket(key, h264);
+    else if (key && (!lastSps || !lastPps)) cacheHeaders(h264);
+    if (waitKey && !key) return;
+    if (dec.decodeQueueSize > 20) { requestKey(); return; } // 解码跟不上：丢到下一个关键帧
+    waitKey = false;
+    dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: (ts++) * 1000, data: h264 }));
+  };
+  ws.onclose = ev => {
+    if (rec) stopRec('连接断开，已自动保存录屏');
+    bRec.disabled = true;
+    releaseAll();
+    if (ev.reason === 'replaced') {
+      st.textContent = '已断开';
+      showMsg('已经在另一个窗口打开，这个窗口断开了。刷新页面可以抢回来。');
+      return;
+    }
+    // 4001：采集程序退出了（比如改了分辨率），马上重连；其他情况（服务端没起来、没有画面）隔 3 秒
+    const wait = ev.code === 4001 ? 800 : 3000;
+    st.textContent = `已断开，${wait < 1000 ? '马上' : '3 秒后'}重连…`;
+    retryTimer = setTimeout(connect, wait);
+  };
+}
+function send(o) {
+  if (control && ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o));
+}
+
+setInterval(() => {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !cfg) return;
+  const idle = performance.now() - lastFrameAt > 1500;
+  st.textContent = `${cfg.w}×${cfg.h}　${idle ? '画面静止' : nFrames + ' 帧/秒'}　${(nBytes * 8 / 1000).toFixed(0)} kbps`;
+  nFrames = 0; nBytes = 0;
+}, 1000);
+
+// 鼠标
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+           y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+}
+function inCanvas(e) {
+  const r = cv.getBoundingClientRect();
+  return e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom;
+}
+addEventListener('mousemove', e => {
+  if (document.fullscreenElement) {
+    if (e.clientY < 4) bar.classList.remove('hide');
+  }
+  if (btnsDown.size || inCanvas(e)) send({ t: 'm', ...pos(e) });
+});
+cv.addEventListener('mousedown', e => {
+  cv.focus();
+  e.preventDefault();
+  btnsDown.add(e.button);
+  send({ t: 'm', ...pos(e) });
+  send({ t: 'b', b: e.button, d: 1 });
+});
+addEventListener('mouseup', e => {
+  if (!btnsDown.has(e.button)) return;
+  btnsDown.delete(e.button);
+  send({ t: 'm', ...pos(e) });
+  send({ t: 'b', b: e.button, d: 0 });
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('auxclick', e => e.preventDefault());
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  // 换算成高精度滚轮单位（120 = 一格）；Chrome/Edge 一格约 100 像素
+  const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
+  send({ t: 'w', v: Math.round(-e.deltaY * k), h: Math.round(e.deltaX * k) });
+}, { passive: false });
+
+// 键盘：按物理键位（code）发送，输入法由远端处理
+function onKey(e, down) {
+  if (!control || document.activeElement !== cv) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (down && e.repeat) return; // 自动重复交给远端
+  if (!e.code) return;
+  if (down) keysDown.add(e.code); else keysDown.delete(e.code);
+  send({ t: 'k', c: e.code, d: down ? 1 : 0 });
+}
+addEventListener('keydown', e => onKey(e, true), true);
+addEventListener('keyup', e => onKey(e, false), true);
+
+function releaseAll() {
+  if (keysDown.size || btnsDown.size) send({ t: 'release' });
+  keysDown.clear(); btnsDown.clear();
+}
+addEventListener('blur', releaseAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+
+// 工具栏
+cbCtl.onchange = () => { setControl(cbCtl.checked); cv.focus(); };
+// 锁屏：Super+L，按下 Super → 按下 L → 松开 L → 松开 Super，每步隔一小会儿，免得桌面没来得及记住修饰键
+document.getElementById('bLock').onclick = async () => {
+  const seq = [['MetaLeft', 1], ['KeyL', 1], ['KeyL', 0], ['MetaLeft', 0]];
+  for (const [c, d] of seq) {
+    send({ t: 'k', c, d });
+    await new Promise(r => setTimeout(r, 40));
+  }
+  cv.focus();
+};
+document.getElementById('bKey').onclick = () => { requestKey(); cv.focus(); };
+document.getElementById('bFull').onclick = async () => {
+  if (document.fullscreenElement) {
+    await document.exitFullscreen();
+  } else {
+    await document.documentElement.requestFullscreen();
+    if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
+  }
+  cv.focus();
+};
+document.addEventListener('fullscreenchange', () => {
+  bar.classList.toggle('hide', !!document.fullscreenElement);
+  if (!document.fullscreenElement && navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
+});
+bar.addEventListener('mouseleave', () => { if (document.fullscreenElement) bar.classList.add('hide'); });
+
+// ---- 截屏与录屏（直接把收到的 H.264 码流封装为 MP4，不二次编码）----
+function safeName(s) {
+  return (s || 'remote-view').replace(/[\\/:*?"<>|\s]+/g, '_');
+}
+function timeTag() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const p = n => String(n).padStart(2, '0');
+  return h > 0 ? `${p(h)}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+}
+
+let shotTipTimer = null;
+bShot.onclick = () => {
+  if (!cfg || !hasFrame) return;
+  const filename = `${safeName(remoteHost)}-${timeTag()}.png`;
+  cv.toBlob(blob => {
+    if (!blob) return;
+    downloadBlob(blob, filename);
+    clearTimeout(shotTipTimer);
+    bShot.textContent = '已截屏';
+    shotTipTimer = setTimeout(() => { bShot.textContent = '截屏'; }, 1200);
+  }, 'image/png');
+  cv.focus();
+};
+
+function splitAnnexB(data) {
+  const nals = [], len = data.length;
+  let i = 0;
+  while (i + 2 < len) {
+    if (data[i] === 0 && data[i + 1] === 0 &&
+        (data[i + 2] === 1 || (i + 3 < len && data[i + 2] === 0 && data[i + 3] === 1))) {
+      const nalStart = i + (data[i + 2] === 1 ? 3 : 4);
+      let j = nalStart;
+      while (j + 2 < len) {
+        if (data[j] === 0 && data[j + 1] === 0 &&
+            (data[j + 2] === 1 || (j + 3 < len && data[j + 2] === 0 && data[j + 3] === 1))) break;
+        j++;
+      }
+      const nalEnd = j + 2 < len ? j : len;
+      if (nalEnd > nalStart) nals.push(data.subarray(nalStart, nalEnd));
+      i = nalEnd;
+    } else {
+      i++;
+    }
+  }
+  return nals;
+}
+function cacheHeaders(annexB) {
+  for (const nal of splitAnnexB(annexB)) {
+    const t = nal[0] & 0x1f;
+    if (t === 7) lastSps = new Uint8Array(nal);
+    else if (t === 8) lastPps = new Uint8Array(nal);
+  }
+}
+function extractAvccSample(annexB) {
+  const nals = splitAnnexB(annexB), kept = [];
+  let sps = null, pps = null, hasIdr = false, totalLen = 0;
+  for (const nal of nals) {
+    const t = nal[0] & 0x1f;
+    if (t === 7) sps = new Uint8Array(nal);
+    else if (t === 8) pps = new Uint8Array(nal);
+    else if (t === 9) continue; // 跳过 AUD
+    else {
+      if (t === 5) hasIdr = true;
+      kept.push(nal);
+      totalLen += 4 + nal.length;
+    }
+  }
+  const payload = new Uint8Array(totalLen);
+  const dv = new DataView(payload.buffer);
+  let off = 0;
+  for (const nal of kept) {
+    dv.setUint32(off, nal.length);
+    payload.set(nal, off + 4);
+    off += 4 + nal.length;
+  }
+  return { payload, sps, pps, hasIdr };
+}
+
+// 最小 ISO BMFF (MP4) 封装器（单路 H.264、无 B 帧、变帧率）
+function mp4Box(type, ...parts) {
+  let len = 8;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, len);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+function mp4FullBox(type, version, flags, ...parts) {
+  const hdr = new Uint8Array(4);
+  new DataView(hdr.buffer).setUint32(0, ((version & 0xff) << 24) | (flags & 0xffffff));
+  return mp4Box(type, hdr, ...parts);
+}
+function mp4U32(...vals) {
+  const out = new Uint8Array(vals.length * 4), dv = new DataView(out.buffer);
+  for (let i = 0; i < vals.length; i++) dv.setUint32(i * 4, vals[i]);
+  return out;
+}
+function mp4Str(s) {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+function buildMp4(width, height, sps, pps, chunks, times, keys, endMs) {
+  const n = chunks.length;
+  const sttsRuns = [];
+  let totalDur = 0;
+  for (let i = 0; i < n; i++) {
+    const d = i < n - 1 ? Math.max(1, Math.round(times[i + 1] - times[i]))
+                        : Math.max(33, Math.round(endMs - times[i]));
+    totalDur += d;
+    if (sttsRuns.length && sttsRuns[sttsRuns.length - 1][1] === d) sttsRuns[sttsRuns.length - 1][0]++;
+    else sttsRuns.push([1, d]);
+  }
+  let mdatDataLen = 0;
+  for (let i = 0; i < n; i++) mdatDataLen += chunks[i].length;
+  const need64 = mdatDataLen + 8 > 0xffffffff;
+  const mdatHdr = need64 ? new Uint8Array(16) : new Uint8Array(8);
+  {
+    const dv = new DataView(mdatHdr.buffer);
+    if (need64) {
+      dv.setUint32(0, 1);
+      mdatHdr.set(mp4Str('mdat'), 4);
+      const total = mdatDataLen + 16;
+      dv.setUint32(8, Math.floor(total / 0x100000000));
+      dv.setUint32(12, total >>> 0);
+    } else {
+      dv.setUint32(0, mdatDataLen + 8);
+      mdatHdr.set(mp4Str('mdat'), 4);
+    }
+  }
+
+  const ftyp = mp4Box('ftyp', mp4Str('isom'), mp4U32(0x200), mp4Str('isomiso2avc1mp41'));
+  const matrix = mp4U32(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000);
+
+  // avcC
+  const profile = sps[1], isHigh = profile === 100 || profile === 110 || profile === 122 || profile === 144;
+  const avccBody = new Uint8Array(11 + sps.length + pps.length + (isHigh ? 4 : 0));
+  const adv = new DataView(avccBody.buffer);
+  let ao = 0;
+  avccBody[ao++] = 1; avccBody[ao++] = profile; avccBody[ao++] = sps[2]; avccBody[ao++] = sps[3];
+  avccBody[ao++] = 0xff; // 4-byte NAL length
+  avccBody[ao++] = 0xe1; // 1 SPS
+  adv.setUint16(ao, sps.length); ao += 2;
+  avccBody.set(sps, ao); ao += sps.length;
+  avccBody[ao++] = 1;    // 1 PPS
+  adv.setUint16(ao, pps.length); ao += 2;
+  avccBody.set(pps, ao); ao += pps.length;
+  if (isHigh) { avccBody[ao++] = 0xfd; avccBody[ao++] = 0xf8; avccBody[ao++] = 0xf8; avccBody[ao++] = 0x00; }
+  const avcC = mp4Box('avcC', avccBody);
+
+  // avc1
+  const avc1Head = new Uint8Array(78);
+  const vdv = new DataView(avc1Head.buffer);
+  vdv.setUint16(6, 1);              // data_reference_index
+  vdv.setUint16(24, width);
+  vdv.setUint16(26, height);
+  vdv.setUint32(28, 0x00480000);    // 72 dpi
+  vdv.setUint32(32, 0x00480000);
+  vdv.setUint16(40, 1);             // frame_count
+  vdv.setUint16(74, 0x0018);        // depth 24
+  vdv.setUint16(76, 0xffff);        // pre_defined = -1
+  const stsd = mp4FullBox('stsd', 0, 0, mp4U32(1), mp4Box('avc1', avc1Head, avcC));
+
+  // stts
+  const sttsBody = new Uint8Array(4 + sttsRuns.length * 8), tdv = new DataView(sttsBody.buffer);
+  tdv.setUint32(0, sttsRuns.length);
+  for (let i = 0; i < sttsRuns.length; i++) {
+    tdv.setUint32(4 + i * 8, sttsRuns[i][0]);
+    tdv.setUint32(8 + i * 8, sttsRuns[i][1]);
+  }
+  const stts = mp4FullBox('stts', 0, 0, sttsBody);
+
+  // stss
+  const stssBody = new Uint8Array(4 + keys.length * 4), kdv = new DataView(stssBody.buffer);
+  kdv.setUint32(0, keys.length);
+  for (let i = 0; i < keys.length; i++) kdv.setUint32(4 + i * 4, keys[i]);
+  const stss = mp4FullBox('stss', 0, 0, stssBody);
+  const stsc = mp4FullBox('stsc', 0, 0, mp4U32(1, 1, n, 1));
+
+  // stsz
+  const stszBody = new Uint8Array(8 + n * 4), sdv = new DataView(stszBody.buffer);
+  sdv.setUint32(0, 0);
+  sdv.setUint32(4, n);
+  for (let i = 0; i < n; i++) sdv.setUint32(8 + i * 4, chunks[i].length);
+  const stsz = mp4FullBox('stsz', 0, 0, stszBody);
+
+  function buildMoov(chunkOffset) {
+    const stco = mp4FullBox('stco', 0, 0, mp4U32(1, chunkOffset));
+    const stbl = mp4Box('stbl', stsd, stts, stss, stsc, stsz, stco);
+    const dinf = mp4Box('dinf', mp4FullBox('dref', 0, 0, mp4U32(1), mp4FullBox('url ', 0, 1)));
+    const vmhd = mp4FullBox('vmhd', 0, 1, new Uint8Array(8));
+    const minf = mp4Box('minf', vmhd, dinf, stbl);
+    const hdlr = mp4FullBox('hdlr', 0, 0, mp4U32(0), mp4Str('vide'), new Uint8Array(12), mp4Str('VideoHandler\0'));
+    const mdhd = mp4FullBox('mdhd', 0, 0, mp4U32(0, 0, 1000, totalDur), new Uint8Array([0x55, 0xc4, 0, 0]));
+    const mdia = mp4Box('mdia', mdhd, hdlr, minf);
+    const tkhd = mp4FullBox('tkhd', 0, 3,
+      mp4U32(0, 0, 1, 0, totalDur, 0, 0, 0, 0), matrix, mp4U32(width << 16, height << 16));
+    const trak = mp4Box('trak', tkhd, mdia);
+    const mvhd = mp4FullBox('mvhd', 0, 0,
+      mp4U32(0, 0, 1000, totalDur, 0x00010000),
+      new Uint8Array([0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+      matrix, new Uint8Array(24), mp4U32(2));
+    return mp4Box('moov', mvhd, trak);
+  }
+
+  const moovSize = buildMoov(0).length;
+  const moov = buildMoov(ftyp.length + moovSize + mdatHdr.length);
+  return new Blob([ftyp, moov, mdatHdr, ...chunks], { type: 'video/mp4' });
+}
+
+function updateRecButton() {
+  if (!rec) return;
+  bRec.textContent = `结束 ${fmtElapsed(performance.now() - rec.startMs)}`;
+}
+function onRecPacket(key, annexB) {
+  if (!rec) return;
+  const s = extractAvccSample(annexB);
+  if (s.sps) { lastSps = s.sps; if (!rec.sps) rec.sps = s.sps; }
+  if (s.pps) { lastPps = s.pps; if (!rec.pps) rec.pps = s.pps; }
+  const isKey = key || s.hasIdr;
+  if (rec.chunks.length === 0) {
+    if (!isKey) return;
+    if (!rec.sps) rec.sps = lastSps;
+    if (!rec.pps) rec.pps = lastPps;
+    if (!rec.sps || !rec.pps) return;
+  }
+  if (s.payload.length === 0) return;
+  const now = performance.now();
+  rec.chunks.push(s.payload);
+  rec.times.push(now);
+  if (isKey) {
+    rec.keys.push(rec.chunks.length);
+    rec.lastKfMs = now;
+    rec.hasDeltaSinceKf = false;
+  } else {
+    rec.hasDeltaSinceKf = true;
+  }
+}
+function startRec() {
+  if (!cfg || !ws || ws.readyState !== WebSocket.OPEN) return;
+  rec = {
+    startMs: performance.now(),
+    width: cfg.w,
+    height: cfg.h,
+    sps: null,
+    pps: null,
+    chunks: [],
+    times: [],
+    keys: [],
+    lastKfMs: 0,
+    hasDeltaSinceKf: false,
+    timer: null,
+  };
+  bRec.classList.add('rec');
+  bRec.title = '点击结束录屏并保存 MP4';
+  updateRecButton();
+  rec.timer = setInterval(() => {
+    if (!rec) return;
+    updateRecButton();
+    // 有画面变化时每 4 秒补一个关键帧，方便播放拖动进度条；画面静止时不打扰
+    if (rec.chunks.length > 0 && rec.hasDeltaSinceKf && performance.now() - rec.lastKfMs >= 4000 &&
+        ws && ws.readyState === WebSocket.OPEN) {
+      rec.hasDeltaSinceKf = false;
+      rec.lastKfMs = performance.now();
+      ws.send('{"t":"kf"}');
+    }
+  }, 250);
+  ws.send('{"t":"kf"}');
+}
+function stopRec(reason) {
+  if (!rec) return;
+  const r = rec;
+  rec = null;
+  clearInterval(r.timer);
+  bRec.classList.remove('rec');
+  bRec.textContent = '录屏';
+  bRec.title = '开始录制当前画面，结束时保存为 MP4';
+  if (r.chunks.length === 0 || !r.sps || !r.pps) {
+    if (!reason) {
+      showMsg('录屏时间太短，还没有录到画面');
+      setTimeout(() => showMsg(''), 3000);
+    }
+    return;
+  }
+  const blob = buildMp4(r.width, r.height, r.sps, r.pps, r.chunks, r.times, r.keys, performance.now());
+  downloadBlob(blob, `${safeName(remoteHost)}-${timeTag()}.mp4`);
+  if (reason) {
+    showMsg(reason);
+    setTimeout(() => showMsg(''), 4000);
+  }
+}
+bRec.onclick = () => {
+  if (rec) stopRec();
+  else startRec();
+  cv.focus();
+};
+
+// ---- 上传文件到设备 ----
+// 文件经 POST /upload 一个一个传（和画面走同一条 SSH 通道，不另开端口），设备上写进它的“下载”目录，不覆盖同名文件。
+const bUp = document.getElementById('bUp'), fileIn = document.getElementById('fileIn');
+const dropEl = document.getElementById('drop'), upEl = document.getElementById('up');
+const upTitle = document.getElementById('upTitle'), upName = document.getElementById('upName');
+const upBar = document.getElementById('upBar'), upInfo = document.getElementById('upInfo');
+const upErr = document.getElementById('upErr');
+let uploadDir = '', upQueue = [], upRunning = false, upCancelled = false, upXhr = null, upHideTimer = null, batch = null;
+
+function fmtSize(n) {
+  if (n < 1024) return n.toFixed(0) + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(0) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+function upRender(title, name, pct, info) {
+  clearTimeout(upHideTimer);
+  upEl.style.display = 'block';
+  upTitle.textContent = title; upTitle.title = title;
+  upName.textContent = name; upName.title = name;
+  upBar.style.width = pct + '%';
+  upInfo.textContent = info; upInfo.title = info;
+}
+function upHideLater(ms) {
+  clearTimeout(upHideTimer);
+  upHideTimer = setTimeout(() => { upEl.style.display = 'none'; }, ms);
+}
+function upAddErr(text) {
+  const d = document.createElement('div');
+  d.textContent = text;
+  upErr.appendChild(d);
+}
+
+// 取设备上的上传目录、能不能传；拿不到（服务端老版本之类）就当可以传，真有问题上传时会报
+async function loadUploadInfo() {
+  try {
+    const j = await (await fetch('/upload/info', { cache: 'no-store' })).json();
+    if (!j.ok) return null;
+    uploadDir = j.dir;
+    bUp.disabled = !j.enabled;
+    bUp.title = j.enabled ? `把本机的文件传到设备的 ${j.dir}。也可以直接把文件或文件夹拖进页面` : j.reason;
+    return j;
+  } catch (e) {
+    return null;
+  }
+}
+
+function uploadOne(it, b) {
+  return new Promise((resolve, reject) => {
+    let name;
+    try { name = encodeURIComponent(it.rel); } catch (e) { reject(new Error('文件名里有不能编码的字符')); return; }
+    const x = upXhr = new XMLHttpRequest();
+    x.open('POST', '/upload');
+    x.setRequestHeader('X-Rv-Name', name);
+    if (it.file.lastModified) x.setRequestHeader('X-Rv-Mtime', String(it.file.lastModified));
+    x.upload.onprogress = e => { b.curSent = e.loaded; upProgress(b); };
+    x.onload = () => {
+      let j = {};
+      try { j = JSON.parse(x.responseText); } catch (e) {}
+      if (x.status === 200 && j.ok) resolve(j); else reject(new Error(j.error || `HTTP ${x.status}`));
+    };
+    x.onerror = () => reject(new Error('传输中断（SSH 断了，或本机的文件读不了）'));
+    x.onabort = () => reject(new Error('已取消'));
+    x.send(it.file);
+  });
+}
+
+function upProgress(b) {
+  const sent = b.sent + b.curSent;
+  const sec = (performance.now() - b.t0) / 1000;
+  upRender(`上传到设备（${Math.min(b.ok + b.fail + 1, b.total)}/${b.total}）`, b.cur ? b.cur.rel : '',
+           b.bytes ? Math.min(100, sent / b.bytes * 100) : 0,
+           `${fmtSize(sent)} / ${fmtSize(b.bytes)}` + (sec > 0.5 ? `　${fmtSize(sent / sec)}/s` : ''));
+}
+
+async function runUploads() {
+  upRunning = true; upCancelled = false;
+  const b = batch;
+  upRender('准备上传…', '', 0, '');
+  const info = await loadUploadInfo();
+  let refuse = '';
+  if (info && !info.enabled) refuse = info.reason;
+  else if (info && info.free != null && b.bytes + info.margin > info.free) {
+    refuse = `设备磁盘空间不够：剩 ${fmtSize(info.free)}，要 ${fmtSize(b.bytes)}（另外要留 ${fmtSize(info.margin)} 余量）`;
+  }
+  if (refuse) {
+    upQueue = [];
+    upRender('不能上传', refuse, 0, '');
+    upRunning = false;
+    return;
+  }
+  while (upQueue.length && !upCancelled) {
+    const it = b.cur = upQueue.shift();
+    b.curSent = 0;
+    upProgress(b);
+    try {
+      const r = await uploadOne(it, b);
+      b.ok++;
+      if (r.path && r.path.split('/').pop() !== it.rel.split('/').pop()) b.renamed++;
+    } catch (e) {
+      if (upCancelled) break;
+      b.fail++;
+      upAddErr(`${it.rel}：${e.message}`);
+    }
+    b.sent += it.file.size;
+  }
+  upXhr = null; upRunning = false;
+  const where = uploadDir ? `→ ${uploadDir}` : '';
+  const extra = b.renamed ? `（${b.renamed} 个重名，已自动改名）` : '';
+  if (upCancelled) {
+    upRender('已取消', `已传完 ${b.ok} 个，剩下的没传`, 100, where);
+    upHideLater(5000);
+  } else if (b.fail === 0) {
+    upRender(`已上传 ${b.ok} 个文件${extra}`, fmtSize(b.bytes), 100, where);
+    upHideLater(8000);
+  } else {
+    upRender(`${b.ok} 个成功，${b.fail} 个失败${extra}`, where, 100, '');  // 有失败的不自动关
+  }
+}
+
+function enqueue(items) {
+  if (!items.length) return;
+  if (!upRunning) {
+    batch = { total: 0, bytes: 0, sent: 0, curSent: 0, cur: null, ok: 0, fail: 0, renamed: 0, t0: performance.now() };
+    upErr.textContent = '';
+  }
+  for (const it of items) { upQueue.push(it); batch.total++; batch.bytes += it.file.size; }
+  if (!upRunning) runUploads(); else upProgress(batch);
+}
+
+// 拖进来的文件夹要递归展开。DataTransfer 在第一个 await 之后就失效了，所以先同步把条目都取出来
+function collectDrop(dt) {
+  const files = [], entries = [];
+  for (const item of dt.items) {
+    if (item.kind !== 'file') continue;
+    const en = item.webkitGetAsEntry && item.webkitGetAsEntry();
+    if (en) entries.push(en);
+    else { const f = item.getAsFile(); if (f) files.push({ file: f, rel: f.name }); }
+  }
+  async function walk(en, prefix) {
+    if (en.isFile) {
+      const f = await new Promise((res, rej) => en.file(res, rej));
+      files.push({ file: f, rel: prefix + en.name });
+    } else if (en.isDirectory) {
+      const rd = en.createReader();
+      for (;;) {  // readEntries 一次最多给 100 个，要读到空为止
+        const list = await new Promise((res, rej) => rd.readEntries(res, rej));
+        if (!list.length) break;
+        for (const c of list) await walk(c, prefix + en.name + '/');
+      }
+    }
+  }
+  return (async () => {
+    for (const en of entries) {
+      try { await walk(en, ''); } catch (e) { console.warn('读取失败', en.name, e); }
+    }
+    return files;
+  })();
+}
+
+bUp.onclick = () => fileIn.click();
+fileIn.onchange = () => {
+  enqueue(Array.from(fileIn.files).map(f => ({ file: f, rel: f.name })));
+  fileIn.value = '';
+  cv.focus();
+};
+fileIn.addEventListener('cancel', () => cv.focus());
+document.getElementById('upX').onclick = () => {
+  if (upRunning) { upCancelled = true; upQueue = []; if (upXhr) upXhr.abort(); }
+  else { upEl.style.display = 'none'; cv.focus(); }
+};
+
+let dragDepth = 0;
+const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+addEventListener('dragenter', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  if (dragDepth++ === 0) {
+    dropEl.textContent = bUp.disabled ? '这台设备不收文件（服务端是只看模式）' : `松开鼠标，上传到设备\n${uploadDir}\n（文件夹也行）`;
+    dropEl.style.display = 'flex';
+  }
+});
+addEventListener('dragover', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = bUp.disabled ? 'none' : 'copy';
+});
+addEventListener('dragleave', e => {
+  if (!hasFiles(e)) return;
+  if (--dragDepth <= 0) { dragDepth = 0; dropEl.style.display = 'none'; }
+});
+addEventListener('drop', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();  // 不拦的话浏览器会直接打开这个文件
+  dragDepth = 0;
+  dropEl.style.display = 'none';
+  if (bUp.disabled) return;
+  collectDrop(e.dataTransfer).then(enqueue);
+  cv.focus();
+});
+
+loadUploadInfo();
+connect();
+cv.focus();
+</script>
+</body>
+</html>

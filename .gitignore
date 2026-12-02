@@ -1,0 +1,7 @@
+device/rv-cap-x11
+device/rv-cap-wlr
+device/*.o
+device/*-client-protocol.h
+device/*-protocol.c
+device/deps/
+__pycache__/
